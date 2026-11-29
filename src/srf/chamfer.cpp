@@ -135,6 +135,12 @@
 //    share. See MakeTorusCorner().
 // Also JOIN, where a split polynomial edge's pieces meet: handled like a
 // tangent end, with the cross-section there as the shared end curve.
+// And NOTCH, a sharp reflex corner (as in text) where the two offsets never
+// meet, even extended, and g is straight: both fillets end at the vertex,
+// their cross-sections in planes through g, and the gap behind the vertex
+// is closed by turning one about g to the other, a horn torus (a cone for
+// chamfers) with its point where the fillets touch g. g is cut there. See
+// MakeNotchCorner().
 //
 // Steps in ModifyEdges()
 // ----------------------
@@ -201,8 +207,9 @@
 //   sphere patch of three bands for fillets (sphere_patch.cpp).
 // - Edges split by Booleans, worked on as pieces (GetPiece()), including
 //   coincident curve copies on the two faces.
-// - Edges that fail are left out and the rest are filleted (text with sharp
-//   notches, such as "B8%", fillets everything else).
+// - Edges that fail are left out and the rest are filleted.
+// - Sharp notches (NOTCH): "B8%SagSolveSpace" fillets every top edge,
+//   closed, fillet and chamfer.
 // - Only the last group is modified (groupmesh.cpp), for testing.
 //
 // Not handled, by decision: point-only (non-exact) curves; differing radii
@@ -225,10 +232,10 @@
 //   extrusions of curves.
 // - Miters at reflex corners with curved faces and unequal cross-sections
 //   (refused now).
-// - Text: very sharp notches (in "B8%") where the offset curves never meet,
-//   even extended, are left out by decision (a straight extension of the
-//   fillet past the edge's end would be needed), with the edges that depend
-//   on them. "B8%SagSolveSpace" exports closed, fillet and chamfer.
+// - Notches: the patch's arc on the shared face must fit in that face (r
+//   behind the vertex); not checked.
+// - Which edge is left out at a refused corner varies from run to run
+//   (L_shape variant 3 as chamfers: 5901 or 6090), all closed.
 // - Naming edges, so a user can pick them, replacing the GetEdgeModifier()
 //   test hook; and making fillet/chamfer its own group type.
 //
@@ -258,6 +265,8 @@ static const int TANGENT  = 2;  // case 2: tangent chain of modified edges
 static const int MITER    = 3;  // case 3: two modified edges meet at a corner
 static const int CORNER   = 4;  // case 4: three modified edges at a corner
 static const int JOIN     = 5;  // a split inside one curved edge
+static const int NOTCH    = 6;  // a sharp reflex corner, closed by a turned
+                                // cross-section (see MakeNotchCorner())
 
 // Flat quadratic and cubic edges are split into this many pieces, each
 // offset on its own: the offset is exact only at a piece's ends.
@@ -299,10 +308,10 @@ struct EdgeMod {
     Vector    vtx[2];         // [k] original vertex
     Piece     nb[2][2];       // [s][k] neighbor piece in face[s] at vtx[k]
     int       nbTrim[2][2];   // [s][k] its trim's index in face[s]
-    int       kind[2];        // [k] END_FACE, TANGENT, MITER or CORNER
+    int       kind[2];        // [k] END_FACE, TANGENT, MITER, CORNER, JOIN or NOTCH
     int       modSide[2];     // [k] TANGENT, MITER: side of the modified neighbor
-    hSSurface sC[2];          // [k] END_FACE: end face C. CORNER: the corner
-                              //     patch, or 0 if there is none yet
+    hSSurface sC[2];          // [k] END_FACE: end face C. CORNER, NOTCH: the
+                              //     corner patch, or 0 if there is none yet
     Vector    cut[2][2];      // [s][k] where off[s] ends
     Vector    endMid[2];      // [k] END_FACE: the end curve's middle control
                               //     point, on the end face
@@ -1186,7 +1195,35 @@ static bool SetUpMiterEnd(SShell *sh, const std::vector<EdgeMod> &mods,
         return false;
     }
     int fs = (fm.face[0].v == em->face[s].v) ? 0 : 1;
+    SSurface *ss = sh->surface.FindById(em->face[s]);
+    // The corner is reflex when f, leaving the vertex, heads out of S as
+    // seen from e.
+    Vector in = InwardAt(ss, em->e, ss->trim[em->trim[s]].backwards,
+                         (k == 0) ? 0.0 : 1.0);
+    Vector fAway = fm.e.Start().Equals(em->vtx[k])
+                       ? fm.e.TangentAt(0.0)
+                       : fm.e.TangentAt(1.0).ScaledBy(-1.0);
+    bool reflex = fAway.Dot(in) < 0;
     if(!IntersectCarriers(em->off[s], fm.off[fs], em->vtx[k], &em->cut[s][k])) {
+        // At a sharp reflex corner (a notch, as in text) the offsets can
+        // miss each other entirely. If g is straight, each fillet ends at
+        // the vertex instead, and the gap behind it is closed by turning
+        // the end cross-section about g.
+        if(reflex && fabs(em->w - fm.w) < 1e-9 && g.b.deg == 1) {
+            double tv = (k == 0) ? 0.0 : 1.0;
+            em->kind[k]    = NOTCH;
+            em->modSide[k] = s;
+            em->tSrf[k]    = tv;
+            em->cut[s][k]  = em->off[s].PointAt(tv);
+            em->cut[o][k]  = em->off[o].PointAt(tv);
+            Vector g0 = g.b.Start(), gd = g.b.Finish().Minus(g0);
+            if(em->cut[o][k].DistanceToLine(g0, gd) > LENGTH_EPS) {
+                dbp("fillet: notch: the fillet doesn't end on g");
+                return false;
+            }
+            em->cut[o][k] = em->cut[o][k].ClosestPointOnLine(g0, gd);
+            return true;
+        }
         dbp("fillet: offset curves don't meet at the corner");
         return false;
     }
@@ -1197,7 +1234,6 @@ static bool SetUpMiterEnd(SShell *sh, const std::vector<EdgeMod> &mods,
     // With straight edges and flat faces the miter is exact, see
     // ExactMiterEnd(). Otherwise TraceMiterEnd() finds it. Either runs once
     // every edge is set up.
-    SSurface *ss = sh->surface.FindById(em->face[s]);
     Vector pn;
     double pd;
     int fo = 1 - fs;
@@ -1211,16 +1247,10 @@ static bool SetUpMiterEnd(SShell *sh, const std::vector<EdgeMod> &mods,
     }
     // At a reflex corner of S the offsets cross past the vertex and the
     // fillets run over each other; tracing toward the vertex would hit the
-    // partner's other face where that face doesn't exist. The corner is
-    // reflex when f, leaving the vertex, heads out of S as seen from e. With
-    // equal cross-sections there is nothing to trace for (no face cut), so
-    // that case is fine.
-    Vector in = InwardAt(ss, em->e, ss->trim[em->trim[s]].backwards,
-                         (k == 0) ? 0.0 : 1.0);
-    Vector fAway = fm.e.Start().Equals(em->vtx[k])
-                       ? fm.e.TangentAt(0.0)
-                       : fm.e.TangentAt(1.0).ScaledBy(-1.0);
-    if(fAway.Dot(in) < 0 && fabs(em->w - fm.w) > 1e-9) {
+    // partner's other face where that face doesn't exist. With equal
+    // cross-sections there is nothing to trace for (no face cut), so that
+    // case is fine.
+    if(reflex && fabs(em->w - fm.w) > 1e-9) {
         dbp("fillet: miter at a reflex corner with curved faces, not supported yet");
         return false;
     }
@@ -2191,7 +2221,7 @@ static void SetUpEdges(SShell *sh, std::vector<EdgeMod> &mods, std::vector<int> 
     for(size_t i = 0; i < mods.size(); i++) {
         for(int k = 0; k < 2; k++) {
             if(mods[i].kind[k] == END_FACE || mods[i].kind[k] == CORNER ||
-               mods[i].kind[k] == JOIN) continue;
+               mods[i].kind[k] == JOIN || mods[i].kind[k] == NOTCH) continue;
             if(!FindPartnerEnd(mods, (int)i, k)) {
                 dbp("fillet: modified neighbors don't meet");
                 bad->push_back((int)i);
@@ -2223,6 +2253,69 @@ static void SetUpEdges(SShell *sh, std::vector<EdgeMod> &mods, std::vector<int> 
 
 // Step 5: build all the new geometry. Still read only. Unmodified neighbors
 // are re-cut where the offsets meet them.
+// The patch made by turning end curve endA (of fillet surface filletA)
+// about the line through pt along axis, until it lands on endB. topA and
+// topB are the curves' ends on the face the two fillets share; the patch's
+// side between them goes to that face as c->topArc. The patch faces the
+// same way as the fillet. Less than 180 degrees.
+static bool TurnedPatch(Corner *c, const SBezier &endA, const SBezier &endB,
+                        const SSurface &filletA, Vector pt, Vector axis,
+                        Vector topA, Vector topB)
+{
+    // a's end curve must lie in a plane through the axis.
+    SBezier prof = endA;
+    Vector ua = topA.Minus(topA.ClosestPointOnLine(pt, axis)),
+           ub = topB.Minus(topB.ClosestPointOnLine(pt, axis));
+    Vector np = (ua.Cross(axis)).WithMagnitude(1.0);
+    for(int i = 0; i <= prof.deg; i++) {
+        if(fabs((prof.ctrl[i].Minus(pt)).Dot(np)) > LENGTH_EPS) {
+            dbp("fillet: turned patch: end cross-section not through the axis");
+            return false;
+        }
+    }
+    double cosT = ua.WithMagnitude(1.0).Dot(ub.WithMagnitude(1.0));
+    double theta = acos(max(-1.0, min(1.0, cosT)));
+    if(theta < 1e-6 || theta > PI - 1e-3) {
+        dbp("fillet: turned patch: can't turn through %.1f degrees", theta * 180 / PI);
+        return false;
+    }
+    if(!topA.RotatedAbout(pt, axis, theta).Equals(topB)) theta = -theta;
+    for(int i = 0; i <= prof.deg; i += prof.deg) {
+        Vector q = prof.ctrl[i].RotatedAbout(pt, axis, theta);
+        if(!q.Equals(endB.Start()) && !q.Equals(endB.Finish())) {
+            dbp("fillet: turned patch: the turned cross-section misses the other");
+            return false;
+        }
+    }
+
+    // Facing the same way as the fillets.
+    Vector q  = prof.PointAt(0.5),
+           nf = SurfaceNormalNear((SSurface *)&filletA, q);
+    SSurface srf = SSurface::FromRevolutionOf(&prof, pt, axis, 0, theta, 0, 0);
+    if(srf.NormalAt(0.5, 0.0).Dot(nf) < 0) {
+        prof.Reverse();
+        srf = SSurface::FromRevolutionOf(&prof, pt, axis, 0, theta, 0, 0);
+    }
+    srf.color = RGBi(100, 100, 100);
+
+    // The arc on the shared face is the patch's side at that end of the
+    // profile.
+    int it = prof.Start().Equals(topA) ? 0 : prof.deg;
+    c->topArc = SBezier::From(Vector4::From(srf.weight[it][0], srf.ctrl[it][0]),
+                              Vector4::From(srf.weight[it][1], srf.ctrl[it][1]),
+                              Vector4::From(srf.weight[it][2], srf.ctrl[it][2]));
+    c->topArc.ctrl[0] = topA;
+    c->topArc.ctrl[2] = topB;
+    c->top[0] = topA;
+    c->top[1] = topB;
+
+    c->patch[0] = srf;
+    for(int m = 0; m < c->n; m++) c->side[m] = 0;
+    c->sphere = false;
+    c->torus  = true;
+    return true;
+}
+
 // Is this corner mixed: one edge convex and two concave, or the reverse?
 static int OddCornerMember(const std::vector<EdgeMod> &mods, const Corner *c) {
     for(int m = 0; m < 3; m++) {
@@ -2272,58 +2365,34 @@ static bool MakeTorusCorner(std::vector<EdgeMod> &mods, Corner *c) {
     }
     if(c->topFace.v == 0) return false;
 
-    // a's end curve must lie in a plane through the axis.
-    SBezier prof = ea->endC[ka];
-    Vector ua = topA.Minus(topA.ClosestPointOnLine(pt, axis)),
-           ub = topB.Minus(topB.ClosestPointOnLine(pt, axis));
-    Vector np = (ua.Cross(axis)).WithMagnitude(1.0);
-    for(int i = 0; i <= prof.deg; i++) {
-        if(fabs((prof.ctrl[i].Minus(pt)).Dot(np)) > LENGTH_EPS) {
-            dbp("fillet: mixed corner: end cross-section not through the axis");
-            return false;
-        }
-    }
-    double cosT = ua.WithMagnitude(1.0).Dot(ub.WithMagnitude(1.0));
-    double theta = acos(max(-1.0, min(1.0, cosT)));
-    if(theta < 1e-6 || theta > PI - 1e-3) {
-        dbp("fillet: mixed corner: can't turn through %.1f degrees", theta * 180 / PI);
+    return TurnedPatch(c, ea->endC[ka], eb->endC[kb], ea->fillet, pt, axis,
+                       topA, topB);
+}
+
+
+// Two fillets ending at a notch (NOTCH): a sharp reflex corner where their
+// offsets never meet. Both end at the vertex, with cross-sections in planes
+// through g, the straight edge between their other faces. Turning one about
+// g to the other closes the gap behind the vertex: a horn torus (a cone for
+// chamfers) with its point on g, where the two fillets touch g.
+static bool MakeNotchCorner(std::vector<EdgeMod> &mods, Corner *c) {
+    if(c->n != 2) return false;
+    EdgeMod *ea = &mods[c->mod[0]],
+            *eb = &mods[c->mod[1]];
+    int ka = c->end[0], kb = c->end[1];
+    if(eb->kind[kb] != NOTCH) return false;
+    int sa = ea->modSide[ka], sb = eb->modSide[kb];
+    if(ea->face[sa].v != eb->face[sb].v) return false;
+    if(!ea->cut[1 - sa][ka].Equals(eb->cut[1 - sb][kb])) {
+        dbp("fillet: notch: the fillets don't meet on g");
         return false;
     }
-    if(!topA.RotatedAbout(pt, axis, theta).Equals(topB)) theta = -theta;
-    for(int i = 0; i <= prof.deg; i += prof.deg) {
-        Vector q = prof.ctrl[i].RotatedAbout(pt, axis, theta);
-        if(!q.Equals(eb->endC[kb].Start()) && !q.Equals(eb->endC[kb].Finish())) {
-            dbp("fillet: mixed corner: the turned cross-section misses the other");
-            return false;
-        }
-    }
-
-    // Facing the same way as the fillets.
-    Vector q  = prof.PointAt(0.5),
-           nf = SurfaceNormalNear(&ea->fillet, q);
-    SSurface srf = SSurface::FromRevolutionOf(&prof, pt, axis, 0, theta, 0, 0);
-    if(srf.NormalAt(0.5, 0.0).Dot(nf) < 0) {
-        prof.Reverse();
-        srf = SSurface::FromRevolutionOf(&prof, pt, axis, 0, theta, 0, 0);
-    }
-    srf.color = RGBi(100, 100, 100);
-
-    // The arc on the shared face is the patch's side at that end of the
-    // profile.
-    int it = prof.Start().Equals(topA) ? 0 : prof.deg;
-    c->topArc = SBezier::From(Vector4::From(srf.weight[it][0], srf.ctrl[it][0]),
-                              Vector4::From(srf.weight[it][1], srf.ctrl[it][1]),
-                              Vector4::From(srf.weight[it][2], srf.ctrl[it][2]));
-    c->topArc.ctrl[0] = topA;
-    c->topArc.ctrl[2] = topB;
-    c->top[0] = topA;
-    c->top[1] = topB;
-
-    c->patch[0] = srf;
-    for(int m = 0; m < 3; m++) c->side[m] = 0;
-    c->sphere = false;
-    c->torus  = true;
-    return true;
+    const SBezier &g = ea->nb[1 - sa][ka].b;
+    Vector pt   = ea->vtx[ka],
+           axis = (g.Finish().Minus(g.Start())).WithMagnitude(1.0);
+    c->topFace = ea->face[sa];
+    return TurnedPatch(c, ea->endC[ka], eb->endC[kb], ea->fillet, pt, axis,
+                       ea->cut[sa][ka], eb->cut[sb][kb]);
 }
 
 static void BuildEdges(SShell *sh, std::vector<EdgeMod> &mods,
@@ -2367,7 +2436,7 @@ static void BuildEdges(SShell *sh, std::vector<EdgeMod> &mods,
     if(!bad->empty()) return;
     for(size_t i = 0; i < mods.size(); i++) {
         for(int k = 0; k < 2; k++) {
-            if(mods[i].kind[k] != CORNER) continue;
+            if(mods[i].kind[k] != CORNER && mods[i].kind[k] != NOTCH) continue;
             if(!AddToCorner(corners, mods[i].vtx[k], (int)i, k)) {
                 dbp("fillet: more than three edges at a corner");
                 bad->push_back((int)i);
@@ -2377,7 +2446,9 @@ static void BuildEdges(SShell *sh, std::vector<EdgeMod> &mods,
     if(!bad->empty()) return;
     for(Corner &c : *corners) {
         bool ok;
-        if(OddCornerMember(mods, &c) >= 0) {
+        if(mods[c.mod[0]].kind[c.end[0]] == NOTCH) {
+            ok = MakeNotchCorner(mods, &c);
+        } else if(OddCornerMember(mods, &c) >= 0) {
             ok = MakeTorusCorner(mods, &c);
         } else {
             ok = mods[c.mod[0]].chamfer ? MakeChamferCorner(mods, &c)
@@ -2444,7 +2515,7 @@ void SShell::ModifyEdges()
         for(int i = 0; i < (c.sphere ? 3 : 1); i++) {
             c.h[i] = surface.AddAndAssignId(&c.patch[i]);
         }
-        for(int m = 0; m < 3; m++) {
+        for(int m = 0; m < c.n; m++) {
             mods[c.mod[m]].sC[c.end[m]] = c.h[c.side[m]];
         }
     }
@@ -2482,7 +2553,8 @@ void SShell::ModifyEdges()
                 }
             } else if(!em.endPts[k].empty()) {
                 em.hEndC[k] = AddPwlCurve(this, em.endPts[k], em.sC[k], em.hFillet);
-            } else if(em.kind[k] == END_FACE || em.kind[k] == CORNER) {
+            } else if(em.kind[k] == END_FACE || em.kind[k] == CORNER ||
+                      em.kind[k] == NOTCH) {
                 em.hEndC[k] = AddCurve(this, em.endC[k], em.sC[k], em.hFillet);
             } else if(em.partner[k] > (int)i) {
                 EdgeMod &pm = mods[em.partner[k]];
@@ -2547,7 +2619,7 @@ void SShell::ModifyEdges()
             SCurve *ec = curve.FindById(em.hEndC[k]);
             STrimBy tf = MakeTrim(em.hEndC[k], c0, c1, ec->pts[0].p);
             surface.FindById(em.hFillet)->trim.Add(&tf);
-            if(em.kind[k] == END_FACE || em.kind[k] == CORNER) {
+            if(em.kind[k] == END_FACE || em.kind[k] == CORNER || em.kind[k] == NOTCH) {
                 STrimBy tc = ReverseTrim(tf);
                 surface.FindById(em.sC[k])->trim.Add(&tc);
             }
