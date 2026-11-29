@@ -126,6 +126,13 @@
 //    FromPlane, trimmed by the three end curves, facing the same way as the
 //    chamfers. The sphere triangle is split at its incenter into three
 //    bands, see sphere_patch.cpp.
+//    A mixed corner (fillets only): one edge concave and two convex, as at
+//    an L block's inside corner, or the reverse. The two wrap around the
+//    odd one's fillet: each ends at the cross-section through its cut on
+//    the odd one's face, which contains the odd fillet's straight spine,
+//    and the patch is that cross-section turned about the spine to the
+//    other's, a piece of a torus. It also adds an arc to the face the two
+//    share. See MakeTorusCorner().
 // Also JOIN, where a split polynomial edge's pieces meet: handled like a
 // tangent end, with the cross-section there as the shared end curve.
 //
@@ -199,7 +206,8 @@
 // - Only the last group is modified (groupmesh.cpp), for testing.
 //
 // Not handled, by decision: point-only (non-exact) curves; differing radii
-// at a vertex; convex and concave edges meeting at a vertex.
+// at a vertex; convex and concave edges meeting at a vertex, except at a
+// mixed corner of three fillets (case 4).
 //
 // Next steps:
 // - Meshing: a chamfer cone (arc edge) trimmed by traced miters at both
@@ -341,10 +349,17 @@ struct Corner {
     Vector    p[3];           // the triangle's corners
     int       side[3];        // [member] the patch its end curve borders
     Vector    t;              // sphere: the incenter
-    SSurface  patch[3];       // chamfer: patch[0]; sphere: band per side
+    SSurface  patch[3];       // chamfer, torus: patch[0]; sphere: band per side
     SBezier   arc[3];         // sphere: arc[i] from p[i] to t
     hSSurface h[3];
     hSCurve   hArc[3];
+    // Torus (a mixed corner): the arc the patch adds to the face shared by
+    // the two fillets that wrap around, between their cuts there.
+    bool      torus;
+    hSSurface topFace;
+    Vector    top[2];
+    SBezier   topArc;
+    hSCurve   hTopArc;
 };
 
 // A neighbor piece that gets shortened (or extended) at one or both ends.
@@ -1661,20 +1676,33 @@ static bool PairTracedMiter(std::vector<EdgeMod> &mods, int i, int k) {
 static bool SetUpCornerEnd(SShell *sh, const std::vector<EdgeMod> &mods,
                            EdgeMod *em, int k)
 {
+    const EdgeMod *fms[2];
+    bool odd[2];
+    for(int s = 0; s < 2; s++) {
+        fms[s] = &mods[NeighborMod(mods, em, s, k)];
+        odd[s] = (fms[s]->convex != em->convex);
+    }
+    // A mixed corner: one edge differs from the other two (convex or
+    // concave), such as the concave crease at an L block's inside corner.
+    // The two wrap around the odd one's fillet, see MakeTorusCorner().
+    bool mixed = odd[0] || odd[1];
+    if(mixed && (em->chamfer || fms[0]->chamfer || fms[1]->chamfer)) {
+        dbp("fillet: chamfers of convex and concave edges at one corner, not supported");
+        return false;
+    }
     hSSurface other[2];
     for(int s = 0; s < 2; s++) {
-        const EdgeMod &fm = mods[NeighborMod(mods, em, s, k)];
-        if(fabs(fm.r - em->r) > LENGTH_EPS || fm.chamfer != em->chamfer) {
+        const EdgeMod &fm = *fms[s];
+        if(!odd[s] && (fabs(fm.r - em->r) > LENGTH_EPS || fm.chamfer != em->chamfer)) {
             dbp("fillet: edges meeting at a corner must have the same radius");
-            return false;
-        }
-        if(fm.convex != em->convex) {
-            dbp("fillet: convex and concave edges at one corner, not supported");
             return false;
         }
         int fs = (fm.face[0].v == em->face[s].v) ? 0 : 1;
         if(fm.face[fs].v != em->face[s].v) return false;
         other[s] = fm.face[1 - fs];
+        // In a mixed corner, one of the two that wrap around doesn't cross
+        // the other's offset in the face they share; see below.
+        if(mixed && !odd[s] && !(odd[0] && odd[1])) continue;
         if(!IntersectCarriers(em->off[s], fm.off[fs], em->vtx[k], &em->cut[s][k])) {
             dbp("fillet: offset curves don't meet at the corner");
             return false;
@@ -1683,6 +1711,13 @@ static bool SetUpCornerEnd(SShell *sh, const std::vector<EdgeMod> &mods,
     if(other[0].v != other[1].v) {
         dbp("fillet: corner neighbors don't share a face");
         return false;
+    }
+    if(mixed && odd[0] != odd[1]) {
+        // This fillet ends at the cross-section through its cut on the odd
+        // one's face, where the odd one's fillet touches that face.
+        int so = odd[0] ? 0 : 1;
+        double t = ParamOn(em->off[so], em->cut[so][k]);
+        em->cut[1 - so][k] = em->off[1 - so].PointAt(t);
     }
     // For a fillet both points are where the corner ball touches e's faces,
     // so they are on one cross-section. A chamfer of a straight edge is
@@ -2188,6 +2223,109 @@ static void SetUpEdges(SShell *sh, std::vector<EdgeMod> &mods, std::vector<int> 
 
 // Step 5: build all the new geometry. Still read only. Unmodified neighbors
 // are re-cut where the offsets meet them.
+// Is this corner mixed: one edge convex and two concave, or the reverse?
+static int OddCornerMember(const std::vector<EdgeMod> &mods, const Corner *c) {
+    for(int m = 0; m < 3; m++) {
+        bool cm = mods[c->mod[m]].convex;
+        if(mods[c->mod[(m + 1) % 3]].convex != cm &&
+           mods[c->mod[(m + 2) % 3]].convex != cm) return m;
+    }
+    return -1;
+}
+
+// The patch closing a mixed corner. The two fillets of one kind (a and b)
+// wrap around the odd one's: their end cross-sections lie in planes through
+// its spine, a straight line, and the patch turns a's about it to b's, a
+// piece of a torus. Its four sides: a's and b's end curves, the odd fillet's
+// end curve, and a new arc on the face a and b share.
+static bool MakeTorusCorner(std::vector<EdgeMod> &mods, Corner *c) {
+    int odd = OddCornerMember(mods, c);
+    if(odd < 0) return false;
+    int ia = (odd + 1) % 3, ib = (odd + 2) % 3;
+    EdgeMod *eo = &mods[c->mod[odd]],
+            *ea = &mods[c->mod[ia]],
+            *eb = &mods[c->mod[ib]];
+    int ko = c->end[odd], ka = c->end[ia], kb = c->end[ib];
+    if(eo->spine.deg != 1) {
+        dbp("fillet: a mixed corner needs a straight odd edge");
+        return false;
+    }
+    Vector pt   = eo->spine.Start(),
+           axis = (eo->spine.Finish().Minus(pt)).WithMagnitude(1.0);
+
+    // Each wrapping fillet's cut not shared with the odd one is on the face
+    // a and b share.
+    Vector topA = ea->cut[0][ka], topB = eb->cut[0][kb];
+    for(int s = 0; s < 2; s++) {
+        if(ea->cut[s][ka].Equals(eo->cut[0][ko]) || ea->cut[s][ka].Equals(eo->cut[1][ko])) {
+            topA = ea->cut[1 - s][ka];
+        }
+        if(eb->cut[s][kb].Equals(eo->cut[0][ko]) || eb->cut[s][kb].Equals(eo->cut[1][ko])) {
+            topB = eb->cut[1 - s][kb];
+        }
+    }
+    c->topFace.v = 0;
+    for(int s = 0; s < 2; s++) {
+        if(ea->face[s].v == eb->face[0].v || ea->face[s].v == eb->face[1].v) {
+            c->topFace = ea->face[s];
+        }
+    }
+    if(c->topFace.v == 0) return false;
+
+    // a's end curve must lie in a plane through the axis.
+    SBezier prof = ea->endC[ka];
+    Vector ua = topA.Minus(topA.ClosestPointOnLine(pt, axis)),
+           ub = topB.Minus(topB.ClosestPointOnLine(pt, axis));
+    Vector np = (ua.Cross(axis)).WithMagnitude(1.0);
+    for(int i = 0; i <= prof.deg; i++) {
+        if(fabs((prof.ctrl[i].Minus(pt)).Dot(np)) > LENGTH_EPS) {
+            dbp("fillet: mixed corner: end cross-section not through the axis");
+            return false;
+        }
+    }
+    double cosT = ua.WithMagnitude(1.0).Dot(ub.WithMagnitude(1.0));
+    double theta = acos(max(-1.0, min(1.0, cosT)));
+    if(theta < 1e-6 || theta > PI - 1e-3) {
+        dbp("fillet: mixed corner: can't turn through %.1f degrees", theta * 180 / PI);
+        return false;
+    }
+    if(!topA.RotatedAbout(pt, axis, theta).Equals(topB)) theta = -theta;
+    for(int i = 0; i <= prof.deg; i += prof.deg) {
+        Vector q = prof.ctrl[i].RotatedAbout(pt, axis, theta);
+        if(!q.Equals(eb->endC[kb].Start()) && !q.Equals(eb->endC[kb].Finish())) {
+            dbp("fillet: mixed corner: the turned cross-section misses the other");
+            return false;
+        }
+    }
+
+    // Facing the same way as the fillets.
+    Vector q  = prof.PointAt(0.5),
+           nf = SurfaceNormalNear(&ea->fillet, q);
+    SSurface srf = SSurface::FromRevolutionOf(&prof, pt, axis, 0, theta, 0, 0);
+    if(srf.NormalAt(0.5, 0.0).Dot(nf) < 0) {
+        prof.Reverse();
+        srf = SSurface::FromRevolutionOf(&prof, pt, axis, 0, theta, 0, 0);
+    }
+    srf.color = RGBi(100, 100, 100);
+
+    // The arc on the shared face is the patch's side at that end of the
+    // profile.
+    int it = prof.Start().Equals(topA) ? 0 : prof.deg;
+    c->topArc = SBezier::From(Vector4::From(srf.weight[it][0], srf.ctrl[it][0]),
+                              Vector4::From(srf.weight[it][1], srf.ctrl[it][1]),
+                              Vector4::From(srf.weight[it][2], srf.ctrl[it][2]));
+    c->topArc.ctrl[0] = topA;
+    c->topArc.ctrl[2] = topB;
+    c->top[0] = topA;
+    c->top[1] = topB;
+
+    c->patch[0] = srf;
+    for(int m = 0; m < 3; m++) c->side[m] = 0;
+    c->sphere = false;
+    c->torus  = true;
+    return true;
+}
+
 static void BuildEdges(SShell *sh, std::vector<EdgeMod> &mods,
                        std::vector<Recut> *recuts, std::vector<Corner> *corners,
                        std::vector<int> *bad)
@@ -2238,8 +2376,13 @@ static void BuildEdges(SShell *sh, std::vector<EdgeMod> &mods,
     }
     if(!bad->empty()) return;
     for(Corner &c : *corners) {
-        bool ok = mods[c.mod[0]].chamfer ? MakeChamferCorner(mods, &c)
-                                         : MakeSphereCorner(mods, &c);
+        bool ok;
+        if(OddCornerMember(mods, &c) >= 0) {
+            ok = MakeTorusCorner(mods, &c);
+        } else {
+            ok = mods[c.mod[0]].chamfer ? MakeChamferCorner(mods, &c)
+                                        : MakeSphereCorner(mods, &c);
+        }
         if(!ok) {
             dbp("fillet: can't build corner");
             bad->push_back(c.mod[0]);
@@ -2409,6 +2552,24 @@ void SShell::ModifyEdges()
                 surface.FindById(em.sC[k])->trim.Add(&tc);
             }
         }
+    }
+
+    // Torus corners: the arc on the face the wrapping fillets share joins
+    // their trims there, running on from the one that ends at it.
+    for(Corner &c : corners) {
+        if(!c.torus) continue;
+        c.hTopArc = AddCurve(this, c.topArc, c.topFace, c.h[0]);
+        SSurface *top = surface.FindById(c.topFace);
+        bool fromA = false;
+        for(STrimBy &stb : top->trim) {
+            if(stb.finish.Equals(c.top[0])) fromA = true;
+        }
+        Vector a = fromA ? c.top[0] : c.top[1],
+               b = fromA ? c.top[1] : c.top[0];
+        STrimBy t = MakeTrim(c.hTopArc, a, b, c.top[0]);
+        top->trim.Add(&t);
+        STrimBy rt = ReverseTrim(t);
+        surface.FindById(c.h[0])->trim.Add(&rt);
     }
 
     // Sphere corners: each band now has its side's trim, the reverse of the

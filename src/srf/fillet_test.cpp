@@ -241,7 +241,16 @@ double SShell::GetEdgeModifier(SCurve &sc)
     //   1: only the top edge at y = 0, which must extend its neighbor past
     //      the reflex corner
     //   2: every edge of the top face, with a miter at the reflex corner
-    const int lShapeVariant = 0;
+    //   3: the inside corner: the two top edges at the reflex corner and
+    //      the concave edge, a mixed corner closed by a torus patch
+    const int lShapeVariant = 3;
+    if(surface.n == 8 && curved == 0 && lShapeVariant == 3) {
+        bool topInner = IsTestLine(b, 2, 10) &&
+            ((IsTestLine(b, 1, 0) && min(b.Start().x, b.Finish().x) > -LENGTH_EPS) ||
+             (IsTestLine(b, 0, 0) && min(b.Start().y, b.Finish().y) > -LENGTH_EPS));
+        bool crease = IsTestLine(b, 0, 0) && IsTestLine(b, 1, 0);
+        return (topInner || crease) ? r : 0.0;
+    }
     if(surface.n == 8 && curved == 0 && lShapeVariant != 0) {
         if(!IsTestLine(b, 2, 10)) return 0.0;
         if(lShapeVariant == 1) {
