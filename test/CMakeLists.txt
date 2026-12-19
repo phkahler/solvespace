@@ -85,6 +85,7 @@ set(testsuite_SOURCES
     group/boolean_skewed_extrude/test.cpp
     group/boolean_trim_across_seam/test.cpp
     group/boolean_split_point_refine/test.cpp
+    group/boolean_past_cylinder_end/test.cpp
     group/link/test.cpp
     group/translate_asy/test.cpp
     group/translate_nd/test.cpp
